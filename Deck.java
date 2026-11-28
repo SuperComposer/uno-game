@@ -1,12 +1,12 @@
+import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.List;
 
 /**
  * Represents a standard 108-card Uno deck with built-in shuffling,
  * state tracking, and draw mechanics.
  */
-public class Deck {
+public class Deck implements Serializable {
     private ArrayList<Card> deck = new ArrayList<>();
     private int currentIndex = 0;
 

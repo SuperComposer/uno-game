@@ -37,7 +37,7 @@ cd uno-game
 
 
 ```bash
-./backup.sh ~/Documents
+-jar Uno.jar
 ```
 
 ## Roadmap

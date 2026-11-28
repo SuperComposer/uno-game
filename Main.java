@@ -5,41 +5,57 @@ import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.awt.geom.Ellipse2D;
 import java.awt.geom.RoundRectangle2D;
+import java.io.IOException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
+import java.io.Serializable;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Random;
 
 /**
- * Swing-based graphical driver for a local Uno game using Card, Deck, and Hand.
+ * Swing-based Uno client and TCP room host using Card, Deck, and Hand.
  */
 public class Main {
-    private static final String[] VALID_COLORS = {"Red", "Blue", "Green", "Yellow"};
+    private static final int DEFAULT_PORT = 5555;
     private static final int DRAW_PENALTY_DELAY_MS = 800;
+    private static final String[] VALID_COLORS = {"Red", "Blue", "Green", "Yellow"};
 
     private JFrame frame;
     private JPanel rootPanel;
     private CardLayout cardLayout;
 
-    // Lobby / Setup components
-    private int roomCode;
-    private JLabel generatedCodeLabel;
-    private JTextField roomInputField;
-    private JLabel roomStatusLabel;
+    // Mode / Lobby UI
+    private JTextField hostIpField;
+    private JTextField portField;
+    private JTextField roomCodeField;
+    private JTextField hostPlayerCountField;
+    private JLabel lobbyStatusLabel;
 
-    private JLabel setupPromptLabel;
-    private JTextField playerCountField;
-    private JLabel playerCountStatusLabel;
+    // Waiting room UI
+    private JLabel waitingRoomInfoLabel;
+    private JLabel waitingPlayersLabel;
 
-    // Game state
-    private int numPlayers;
-    private Deck deck;
-    private ArrayList<Hand> players;
+    // Client networking
+    private Socket socket;
+    private ObjectOutputStream out;
+    private ObjectInputStream in;
+
+    // Local client game state (only this player's hand is sent privately)
+    private int myPlayerIndex = -1;
+    private int numPlayers = 0;
+    private Hand myHand;
     private Card topCard;
-    private int currentPlayerIndex;
+    private int currentPlayerIndex = 0;
     private boolean clockwise = true;
+    private int[] opponentCounts = new int[0];
     private int selectedCardIndex = -1;
     private boolean inputLocked = false;
 
-    // Game UI components
+    // Game UI
     private JLabel turnBannerLabel;
     private JLabel opponentsLabel;
     private JLabel statusBannerLabel;
@@ -48,109 +64,139 @@ public class Main {
     private JButton drawButton;
     private JButton playButton;
 
+    // Server-side state (active only on the host instance)
+    private final Object serverLock = new Object();
+    private ServerSocket serverSocket;
+    private int hostedRoomCode;
+    private int hostedMaxPlayers;
+    private final List<ClientSession> sessions = new ArrayList<>();
+    private Deck serverDeck;
+    private List<Hand> serverHands;
+    private Card serverTopCard;
+    private int serverCurrentPlayer;
+    private boolean serverClockwise = true;
+    private boolean serverGameStarted = false;
+
     public static void main(String[] args) {
         SwingUtilities.invokeLater(() -> new Main().createAndShowGui());
     }
 
     private void createAndShowGui() {
-        Random random = new Random();
-        roomCode = 1000 + random.nextInt(9000);
-
-        frame = new JFrame("UNO");
+        frame = new JFrame("UNO Multiplayer");
         frame.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
-        frame.setSize(940, 640);
-        frame.setMinimumSize(new Dimension(780, 540));
+        frame.setSize(960, 660);
+        frame.setMinimumSize(new Dimension(800, 560));
         frame.setLocationRelativeTo(null);
 
         cardLayout = new CardLayout();
         rootPanel = new JPanel(cardLayout);
         rootPanel.setBackground(new Color(24, 58, 42));
 
-        rootPanel.add(buildRoomPanel(), "ROOM");
-        rootPanel.add(buildPlayerCountPanel(), "PLAYERS");
+        rootPanel.add(buildLobbyPanel(), "LOBBY");
+        rootPanel.add(buildWaitingPanel(), "WAITING");
         rootPanel.add(buildGamePanel(), "GAME");
 
         frame.setContentPane(rootPanel);
-        cardLayout.show(rootPanel, "ROOM");
+        cardLayout.show(rootPanel, "LOBBY");
         frame.setVisible(true);
     }
 
-    private JPanel buildRoomPanel() {
+    private JPanel buildLobbyPanel() {
         JPanel panel = new JPanel(new GridBagLayout());
         panel.setBackground(new Color(24, 58, 42));
 
-        JPanel cardBox = new JPanel();
-        cardBox.setLayout(new BoxLayout(cardBox, BoxLayout.Y_AXIS));
-        cardBox.setBackground(new Color(34, 78, 56));
-        cardBox.setBorder(new EmptyBorder(32, 40, 32, 40));
+        JPanel box = new JPanel();
+        box.setLayout(new BoxLayout(box, BoxLayout.Y_AXIS));
+        box.setBackground(new Color(34, 78, 56));
+        box.setBorder(new EmptyBorder(28, 36, 28, 36));
 
-        JLabel title = new JLabel("WELCOME TO UNO");
+        JLabel title = new JLabel("UNO ROOM LOBBY");
         title.setForeground(Color.WHITE);
-        title.setFont(new Font("SansSerif", Font.BOLD, 28));
+        title.setFont(new Font("SansSerif", Font.BOLD, 26));
         title.setAlignmentX(Component.CENTER_ALIGNMENT);
 
-        generatedCodeLabel = new JLabel("Room Code: " + roomCode);
-        generatedCodeLabel.setForeground(new Color(255, 215, 64));
-        generatedCodeLabel.setFont(new Font("Monospaced", Font.BOLD, 20));
-        generatedCodeLabel.setAlignmentX(Component.CENTER_ALIGNMENT);
+        JLabel ipLabel = new JLabel("Host IP Address:");
+        ipLabel.setForeground(Color.WHITE);
+        ipLabel.setAlignmentX(Component.CENTER_ALIGNMENT);
 
-        JLabel prompt = new JLabel("Enter room code to join:");
-        prompt.setForeground(Color.WHITE);
-        prompt.setFont(new Font("SansSerif", Font.PLAIN, 15));
-        prompt.setAlignmentX(Component.CENTER_ALIGNMENT);
+        hostIpField = new JTextField("127.0.0.1", 16);
+        hostIpField.setMaximumSize(new Dimension(220, 32));
+        hostIpField.setHorizontalAlignment(JTextField.CENTER);
+        hostIpField.setAlignmentX(Component.CENTER_ALIGNMENT);
 
-        roomInputField = new JTextField(10);
-        roomInputField.setMaximumSize(new Dimension(200, 36));
-        roomInputField.setFont(new Font("Monospaced", Font.BOLD, 18));
-        roomInputField.setHorizontalAlignment(JTextField.CENTER);
-        roomInputField.setAlignmentX(Component.CENTER_ALIGNMENT);
+        JLabel portLabel = new JLabel("Port:");
+        portLabel.setForeground(Color.WHITE);
+        portLabel.setAlignmentX(Component.CENTER_ALIGNMENT);
 
-        JButton joinButton = new JButton("Join Room");
-        joinButton.setFont(new Font("SansSerif", Font.BOLD, 15));
-        joinButton.setAlignmentX(Component.CENTER_ALIGNMENT);
+        portField = new JTextField(String.valueOf(DEFAULT_PORT), 8);
+        portField.setMaximumSize(new Dimension(120, 32));
+        portField.setHorizontalAlignment(JTextField.CENTER);
+        portField.setAlignmentX(Component.CENTER_ALIGNMENT);
 
-        roomStatusLabel = new JLabel(" ");
-        roomStatusLabel.setForeground(new Color(255, 130, 130));
-        roomStatusLabel.setFont(new Font("SansSerif", Font.PLAIN, 13));
-        roomStatusLabel.setAlignmentX(Component.CENTER_ALIGNMENT);
+        JLabel codeLabel = new JLabel("4-Digit Room Code (to Join):");
+        codeLabel.setForeground(Color.WHITE);
+        codeLabel.setAlignmentX(Component.CENTER_ALIGNMENT);
 
-        joinButton.addActionListener(e -> handleJoinRoom());
-        roomInputField.addActionListener(e -> handleJoinRoom());
+        roomCodeField = new JTextField(8);
+        roomCodeField.setMaximumSize(new Dimension(140, 34));
+        roomCodeField.setFont(new Font("Monospaced", Font.BOLD, 17));
+        roomCodeField.setHorizontalAlignment(JTextField.CENTER);
+        roomCodeField.setAlignmentX(Component.CENTER_ALIGNMENT);
 
-        cardBox.add(title);
-        cardBox.add(Box.createVerticalStrut(10));
-        cardBox.add(generatedCodeLabel);
-        cardBox.add(Box.createVerticalStrut(24));
-        cardBox.add(prompt);
-        cardBox.add(Box.createVerticalStrut(8));
-        cardBox.add(roomInputField);
-        cardBox.add(Box.createVerticalStrut(14));
-        cardBox.add(joinButton);
-        cardBox.add(Box.createVerticalStrut(12));
-        cardBox.add(roomStatusLabel);
+        JLabel countLabel = new JLabel("Number of Players (2 - 6, to Host):");
+        countLabel.setForeground(Color.WHITE);
+        countLabel.setAlignmentX(Component.CENTER_ALIGNMENT);
 
-        panel.add(cardBox);
+        hostPlayerCountField = new JTextField("2", 6);
+        hostPlayerCountField.setMaximumSize(new Dimension(120, 32));
+        hostPlayerCountField.setHorizontalAlignment(JTextField.CENTER);
+        hostPlayerCountField.setAlignmentX(Component.CENTER_ALIGNMENT);
+
+        JPanel btnRow = new JPanel(new FlowLayout(FlowLayout.CENTER, 14, 6));
+        btnRow.setOpaque(false);
+
+        JButton hostBtn = new JButton("Host Room");
+        JButton joinBtn = new JButton("Join Room");
+        hostBtn.setFont(new Font("SansSerif", Font.BOLD, 14));
+        joinBtn.setFont(new Font("SansSerif", Font.BOLD, 14));
+
+        hostBtn.addActionListener(e -> handleHostRoom());
+        joinBtn.addActionListener(e -> handleJoinRoom());
+
+        btnRow.add(hostBtn);
+        btnRow.add(joinBtn);
+
+        lobbyStatusLabel = new JLabel(" ");
+        lobbyStatusLabel.setForeground(new Color(255, 145, 145));
+        lobbyStatusLabel.setAlignmentX(Component.CENTER_ALIGNMENT);
+
+        box.add(title);
+        box.add(Box.createVerticalStrut(18));
+        box.add(ipLabel);
+        box.add(Box.createVerticalStrut(4));
+        box.add(hostIpField);
+        box.add(Box.createVerticalStrut(10));
+        box.add(portLabel);
+        box.add(Box.createVerticalStrut(4));
+        box.add(portField);
+        box.add(Box.createVerticalStrut(12));
+        box.add(codeLabel);
+        box.add(Box.createVerticalStrut(4));
+        box.add(roomCodeField);
+        box.add(Box.createVerticalStrut(12));
+        box.add(countLabel);
+        box.add(Box.createVerticalStrut(4));
+        box.add(hostPlayerCountField);
+        box.add(Box.createVerticalStrut(14));
+        box.add(btnRow);
+        box.add(Box.createVerticalStrut(8));
+        box.add(lobbyStatusLabel);
+
+        panel.add(box);
         return panel;
     }
 
-    private void handleJoinRoom() {
-        String text = roomInputField.getText().trim();
-        try {
-            int entered = Integer.parseInt(text);
-            if (entered == roomCode) {
-                roomStatusLabel.setText(" ");
-                setupPromptLabel.setText("Joined Room " + roomCode + " — Enter number of players (2 - 6):");
-                cardLayout.show(rootPanel, "PLAYERS");
-                playerCountField.requestFocusInWindow();
-            } else {
-                roomStatusLabel.setText("Incorrect room code. Try again.");
-            }
-        } catch (NumberFormatException ex) {
-            roomStatusLabel.setText("Please enter a valid 4-digit room code.");
-        }
-    }
-
-    private JPanel buildPlayerCountPanel() {
+    private JPanel buildWaitingPanel() {
         JPanel panel = new JPanel(new GridBagLayout());
         panel.setBackground(new Color(24, 58, 42));
 
@@ -159,75 +205,22 @@ public class Main {
         box.setBackground(new Color(34, 78, 56));
         box.setBorder(new EmptyBorder(32, 40, 32, 40));
 
-        setupPromptLabel = new JLabel("Enter number of players (2 - 6):");
-        setupPromptLabel.setForeground(Color.WHITE);
-        setupPromptLabel.setFont(new Font("SansSerif", Font.BOLD, 16));
-        setupPromptLabel.setAlignmentX(Component.CENTER_ALIGNMENT);
+        waitingRoomInfoLabel = new JLabel("Waiting for players...");
+        waitingRoomInfoLabel.setForeground(new Color(255, 215, 64));
+        waitingRoomInfoLabel.setFont(new Font("SansSerif", Font.BOLD, 20));
+        waitingRoomInfoLabel.setAlignmentX(Component.CENTER_ALIGNMENT);
 
-        playerCountField = new JTextField(6);
-        playerCountField.setMaximumSize(new Dimension(140, 36));
-        playerCountField.setFont(new Font("SansSerif", Font.BOLD, 18));
-        playerCountField.setHorizontalAlignment(JTextField.CENTER);
-        playerCountField.setAlignmentX(Component.CENTER_ALIGNMENT);
+        waitingPlayersLabel = new JLabel("Connected: 0 / 0");
+        waitingPlayersLabel.setForeground(Color.WHITE);
+        waitingPlayersLabel.setFont(new Font("SansSerif", Font.PLAIN, 16));
+        waitingPlayersLabel.setAlignmentX(Component.CENTER_ALIGNMENT);
 
-        JButton startButton = new JButton("Start Game");
-        startButton.setFont(new Font("SansSerif", Font.BOLD, 15));
-        startButton.setAlignmentX(Component.CENTER_ALIGNMENT);
-
-        playerCountStatusLabel = new JLabel(" ");
-        playerCountStatusLabel.setForeground(new Color(255, 130, 130));
-        playerCountStatusLabel.setFont(new Font("SansSerif", Font.PLAIN, 13));
-        playerCountStatusLabel.setAlignmentX(Component.CENTER_ALIGNMENT);
-
-        startButton.addActionListener(e -> handleStartGame());
-        playerCountField.addActionListener(e -> handleStartGame());
-
-        box.add(setupPromptLabel);
+        box.add(waitingRoomInfoLabel);
         box.add(Box.createVerticalStrut(14));
-        box.add(playerCountField);
-        box.add(Box.createVerticalStrut(14));
-        box.add(startButton);
-        box.add(Box.createVerticalStrut(12));
-        box.add(playerCountStatusLabel);
+        box.add(waitingPlayersLabel);
 
         panel.add(box);
         return panel;
-    }
-
-    private void handleStartGame() {
-        String text = playerCountField.getText().trim();
-        try {
-            int count = Integer.parseInt(text);
-            if (count < 2 || count > 6) {
-                playerCountStatusLabel.setText("Please enter a number between 2 and 6.");
-                return;
-            }
-            numPlayers = count;
-            initializeMatch();
-            cardLayout.show(rootPanel, "GAME");
-            refreshGameView("Game started! Player 1's turn.");
-        } catch (NumberFormatException ex) {
-            playerCountStatusLabel.setText("Please enter a valid number (2 - 6).");
-        }
-    }
-
-    private void initializeMatch() {
-        deck = new Deck();
-        players = new ArrayList<>();
-        for (int i = 0; i < numPlayers; i++) {
-            players.add(new Hand(deck));
-        }
-
-        topCard = deck.draw();
-        while (topCard.getWild() || !topCard.getFace().matches("[0-9]")) {
-            deck.shuffle();
-            topCard = deck.draw();
-        }
-
-        currentPlayerIndex = 0;
-        clockwise = true;
-        selectedCardIndex = -1;
-        inputLocked = false;
     }
 
     private JPanel buildGamePanel() {
@@ -242,7 +235,7 @@ public class Main {
         leftInfo.setLayout(new BoxLayout(leftInfo, BoxLayout.Y_AXIS));
         leftInfo.setOpaque(false);
 
-        turnBannerLabel = new JLabel("PLAYER 1'S TURN");
+        turnBannerLabel = new JLabel("WAITING...");
         turnBannerLabel.setForeground(new Color(255, 215, 64));
         turnBannerLabel.setFont(new Font("SansSerif", Font.BOLD, 20));
         turnBannerLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
@@ -256,7 +249,7 @@ public class Main {
         leftInfo.add(Box.createVerticalStrut(4));
         leftInfo.add(opponentsLabel);
 
-        statusBannerLabel = new JLabel("Select a playable card or draw.");
+        statusBannerLabel = new JLabel("Waiting for game state...");
         statusBannerLabel.setForeground(Color.WHITE);
         statusBannerLabel.setFont(new Font("SansSerif", Font.PLAIN, 14));
 
@@ -280,7 +273,7 @@ public class Main {
         handScroll.setOpaque(false);
         handScroll.getViewport().setOpaque(false);
         handScroll.setBorder(null);
-        handScroll.setPreferredSize(new Dimension(880, 175));
+        handScroll.setPreferredSize(new Dimension(900, 175));
 
         JPanel controls = new JPanel(new FlowLayout(FlowLayout.CENTER, 16, 4));
         controls.setOpaque(false);
@@ -288,13 +281,15 @@ public class Main {
         drawButton = new JButton("Draw");
         drawButton.setFont(new Font("SansSerif", Font.BOLD, 15));
         drawButton.setPreferredSize(new Dimension(120, 38));
+        drawButton.setVisible(false);
 
         playButton = new JButton("Play");
         playButton.setFont(new Font("SansSerif", Font.BOLD, 15));
         playButton.setPreferredSize(new Dimension(120, 38));
+        playButton.setVisible(false);
 
-        drawButton.addActionListener(e -> handleDrawAction());
-        playButton.addActionListener(e -> handlePlayAction());
+        drawButton.addActionListener(e -> sendAction(ActionType.DRAW, -1, null));
+        playButton.addActionListener(e -> handlePlayClicked());
 
         controls.add(drawButton);
         controls.add(playButton);
@@ -309,130 +304,224 @@ public class Main {
         return panel;
     }
 
-    private void handleDrawAction() {
-        if (inputLocked) {
-            return;
-        }
-        Hand currentHand = players.get(currentPlayerIndex);
-        int playerNum = currentPlayerIndex + 1;
-        currentHand.draw(deck, 1);
-        selectedCardIndex = -1;
-        currentPlayerIndex = getNextPlayerIndex(currentPlayerIndex, numPlayers, clockwise);
-        refreshGameView("Player " + playerNum + " drew a card.");
-    }
-
-    private void handlePlayAction() {
-        if (inputLocked) {
-            return;
-        }
-        Hand currentHand = players.get(currentPlayerIndex);
-        int playerNum = currentPlayerIndex + 1;
-
-        if (selectedCardIndex < 0 || selectedCardIndex >= currentHand.size()) {
-            statusBannerLabel.setText("Click a card first, then click Play.");
-            return;
-        }
-
-        Card cardToRemove = currentHand.getHand().get(selectedCardIndex);
-        Card playedCard = cardToRemove;
-        if (!playedCard.canPlay(topCard)) {
-            statusBannerLabel.setText("That card cannot be played on the current top card. Try again.");
-            return;
-        }
-
-        if (playedCard.getWild()) {
-            String pickedColor = promptWildColor();
-            if (pickedColor == null) {
-                statusBannerLabel.setText("Choose a wild color to complete your play.");
+    private void handleHostRoom() {
+        int port;
+        int maxPlayers;
+        try {
+            port = Integer.parseInt(portField.getText().trim());
+            maxPlayers = Integer.parseInt(hostPlayerCountField.getText().trim());
+            if (maxPlayers < 2 || maxPlayers > 6) {
+                lobbyStatusLabel.setText("Player count must be between 2 and 6.");
                 return;
             }
-            playedCard = new Card(playedCard.getFace(), pickedColor, true);
-        }
-
-        currentHand.play(cardToRemove);
-        topCard = playedCard;
-        selectedCardIndex = -1;
-
-        StringBuilder msg = new StringBuilder("Player " + playerNum + " played " + describeCard(playedCard) + ".");
-
-        if (currentHand.size() == 1) {
-            msg.append(" Player ").append(playerNum).append(" yelled UNO!");
-        }
-
-        if (currentHand.size() == 0) {
-            refreshGameView("🎉 Player " + playerNum + " wins the game!");
-            setControlsEnabled(false);
-            JOptionPane.showMessageDialog(frame, "Congratulations! Player " + playerNum + " wins the game!", "Game Over", JOptionPane.INFORMATION_MESSAGE);
+        } catch (NumberFormatException ex) {
+            lobbyStatusLabel.setText("Enter a valid port and player count.");
             return;
         }
 
-        boolean otherPlayerGainedCards = false;
-        String face = playedCard.getFace();
+        hostedRoomCode = 1000 + new Random().nextInt(9000);
+        hostedMaxPlayers = maxPlayers;
 
-        if (face.equals("Reverse")) {
-            if (numPlayers == 2) {
-                currentPlayerIndex = getNextPlayerIndex(currentPlayerIndex, numPlayers, clockwise);
-                msg.append(" Reverse in 2-player skips the opponent!");
-            } else {
-                clockwise = !clockwise;
-                msg.append(" Direction reversed!");
+        try {
+            serverSocket = new ServerSocket(port);
+        } catch (IOException ex) {
+            lobbyStatusLabel.setText("Could not open port " + port + ": " + ex.getMessage());
+            return;
+        }
+
+        Thread acceptor = new Thread(this::acceptClientsLoop, "Uno-Server-Acceptor");
+        acceptor.setDaemon(true);
+        acceptor.start();
+
+        String localIp = "127.0.0.1";
+        try {
+            localIp = InetAddress.getLocalHost().getHostAddress();
+        } catch (Exception ignored) {
+        }
+
+        waitingRoomInfoLabel.setText("Room Code: " + hostedRoomCode + "  |  Host IP: " + localIp + ":" + port);
+        waitingPlayersLabel.setText("Connected: 0 / " + hostedMaxPlayers);
+        cardLayout.show(rootPanel, "WAITING");
+
+        connectClient("127.0.0.1", port, hostedRoomCode);
+    }
+
+    private void handleJoinRoom() {
+        String ip = hostIpField.getText().trim();
+        int port;
+        int code;
+        try {
+            port = Integer.parseInt(portField.getText().trim());
+            code = Integer.parseInt(roomCodeField.getText().trim());
+        } catch (NumberFormatException ex) {
+            lobbyStatusLabel.setText("Enter valid IP, port, and 4-digit room code.");
+            return;
+        }
+
+        waitingRoomInfoLabel.setText("Connecting to Room " + code + "...");
+        waitingPlayersLabel.setText("Please wait...");
+        cardLayout.show(rootPanel, "WAITING");
+        connectClient(ip, port, code);
+    }
+
+    private void connectClient(String ip, int port, int roomCode) {
+        Thread reader = new Thread(() -> {
+            try {
+                socket = new Socket(ip, port);
+                out = new ObjectOutputStream(socket.getOutputStream());
+                in = new ObjectInputStream(socket.getInputStream());
+
+                out.writeObject(roomCode);
+                out.flush();
+
+                while (true) {
+                    Object msg = in.readObject();
+                    if (msg instanceof StatePacket packet) {
+                        SwingUtilities.invokeLater(() -> applyStatePacket(packet));
+                    } else if (msg instanceof String err && err.startsWith("ERROR:")) {
+                        SwingUtilities.invokeLater(() -> {
+                            lobbyStatusLabel.setText(err.substring(6).trim());
+                            cardLayout.show(rootPanel, "LOBBY");
+                        });
+                        break;
+                    }
+                }
+            } catch (Exception ex) {
+                SwingUtilities.invokeLater(() -> {
+                    lobbyStatusLabel.setText("Connection ended: " + ex.getMessage());
+                    cardLayout.show(rootPanel, "LOBBY");
+                });
             }
-        } else if (face.equals("Skip")) {
-            int skipped = getNextPlayerIndex(currentPlayerIndex, numPlayers, clockwise);
-            currentPlayerIndex = skipped;
-            msg.append(" Player ").append(skipped + 1).append(" was skipped!");
-        } else if (face.equals("Draw Two")) {
-            int target = getNextPlayerIndex(currentPlayerIndex, numPlayers, clockwise);
-            players.get(target).draw(deck, 2);
-            currentPlayerIndex = target;
-            otherPlayerGainedCards = true;
-            msg.append(" Player ").append(target + 1).append(" draws 2 and is skipped!");
-        } else if (face.equals("Draw Four")) {
-            int target = getNextPlayerIndex(currentPlayerIndex, numPlayers, clockwise);
-            players.get(target).draw(deck, 4);
-            currentPlayerIndex = target;
-            otherPlayerGainedCards = true;
-            msg.append(" Player ").append(target + 1).append(" draws 4 and is skipped!");
+        }, "Uno-Client-Reader");
+        reader.setDaemon(true);
+        reader.start();
+    }
+
+    private void sendAction(ActionType type, int cardIndex, String wildColor) {
+        if (inputLocked || myPlayerIndex != currentPlayerIndex || out == null) {
+            return;
+        }
+        try {
+            out.writeObject(new ActionPacket(type, myPlayerIndex, cardIndex, wildColor));
+            out.flush();
+        } catch (IOException ex) {
+            statusBannerLabel.setText("Failed to send action: " + ex.getMessage());
+        }
+    }
+
+    private void handlePlayClicked() {
+        if (inputLocked || myPlayerIndex != currentPlayerIndex) {
+            return;
+        }
+        if (myHand == null || selectedCardIndex < 0 || selectedCardIndex >= myHand.size()) {
+            statusBannerLabel.setText("Select a card first, then click Play.");
+            return;
         }
 
-        int nextPlayerIndex = getNextPlayerIndex(currentPlayerIndex, numPlayers, clockwise);
+        Card card = myHand.getHand().get(selectedCardIndex);
+        if (!card.canPlay(topCard)) {
+            statusBannerLabel.setText("That card cannot be played on the current top card.");
+            return;
+        }
 
-        if (otherPlayerGainedCards) {
-            // Pause briefly at the end of the turn so the draw penalty is visible before advancing
-            setControlsEnabled(false);
-            statusBannerLabel.setText(msg.toString());
-            updateOpponentsLabel();
-            topCardPanel.repaint();
-            handPanel.revalidate();
-            handPanel.repaint();
+        String chosenColor = null;
+        if (card.getWild()) {
+            chosenColor = (String) JOptionPane.showInputDialog(
+                    frame,
+                    "Wild card played! Choose a color:",
+                    "Select Wild Color",
+                    JOptionPane.PLAIN_MESSAGE,
+                    null,
+                    VALID_COLORS,
+                    VALID_COLORS[0]
+            );
+            if (chosenColor == null) {
+                statusBannerLabel.setText("Choose a wild color to play that card.");
+                return;
+            }
+        }
 
-            Timer delayTimer = new Timer(DRAW_PENALTY_DELAY_MS, e -> {
-                currentPlayerIndex = nextPlayerIndex;
-                refreshGameView(msg.toString());
-            });
-            delayTimer.setRepeats(false);
-            delayTimer.start();
+        int indexToPlay = selectedCardIndex;
+        selectedCardIndex = -1;
+        sendAction(ActionType.PLAY, indexToPlay, chosenColor);
+    }
+
+    private void applyStatePacket(StatePacket packet) {
+        this.myPlayerIndex = packet.yourPlayerIndex;
+        this.numPlayers = packet.numPlayers;
+        this.myHand = packet.yourHand;
+        this.topCard = packet.topCard;
+        this.currentPlayerIndex = packet.currentPlayerIndex;
+        this.clockwise = packet.clockwise;
+        this.opponentCounts = packet.opponentCounts;
+
+        if (!packet.gameStarted) {
+            waitingRoomInfoLabel.setText("Room Code: " + packet.roomCode + "  (You are Player " + (myPlayerIndex + 1) + ")");
+            waitingPlayersLabel.setText("Waiting for players: " + packet.connectedCount + " / " + packet.numPlayers);
+            cardLayout.show(rootPanel, "WAITING");
+            return;
+        }
+
+        cardLayout.show(rootPanel, "GAME");
+        selectedCardIndex = -1;
+
+        String dirSymbol = numPlayers == 2 ? "2P" : (clockwise ? "↻ CW" : "↺ CCW");
+        if (packet.winnerPlayerIndex >= 0) {
+            turnBannerLabel.setText("GAME OVER  [" + dirSymbol + "]");
         } else {
-            currentPlayerIndex = nextPlayerIndex;
-            refreshGameView(msg.toString());
+            turnBannerLabel.setText("YOU: P" + (myPlayerIndex + 1) + "  |  TURN: P" + (currentPlayerIndex + 1) + "  [" + dirSymbol + "]");
         }
+
+        updateOpponentsLabel();
+        statusBannerLabel.setText(packet.statusMessage);
+        topCardPanel.repaint();
+        handPanel.revalidate();
+        handPanel.repaint();
+
+        if (packet.winnerPlayerIndex >= 0) {
+            setTurnControlsVisible(false);
+            return;
+        }
+
+        boolean isMyTurn = (myPlayerIndex == currentPlayerIndex);
+        if (packet.endOfTurnPenaltyDelay) {
+            setTurnControlsVisible(false);
+            inputLocked = true;
+            Timer t = new Timer(DRAW_PENALTY_DELAY_MS, e -> {
+                inputLocked = false;
+                setTurnControlsVisible(myPlayerIndex == currentPlayerIndex);
+                handPanel.repaint();
+            });
+            t.setRepeats(false);
+            t.start();
+        } else {
+            inputLocked = false;
+            setTurnControlsVisible(isMyTurn);
+        }
+    }
+
+    private void setTurnControlsVisible(boolean visible) {
+        drawButton.setVisible(visible);
+        playButton.setVisible(visible);
+        drawButton.setEnabled(visible && !inputLocked);
+        playButton.setEnabled(visible && !inputLocked);
     }
 
     private void updateOpponentsLabel() {
-        if (players == null || players.isEmpty()) {
+        if (opponentCounts == null || opponentCounts.length == 0) {
             opponentsLabel.setText("Opponents: ");
             return;
         }
         StringBuilder sb = new StringBuilder("Opponents: ");
         boolean first = true;
         for (int i = 0; i < numPlayers; i++) {
-            if (i == currentPlayerIndex) {
+            if (i == myPlayerIndex) {
                 continue;
             }
             if (!first) {
                 sb.append("  |  ");
             }
-            int count = players.get(i).size();
+            int count = opponentCounts[i];
             sb.append("P").append(i + 1).append(": ").append(count)
                     .append(count == 1 ? " card" : " cards");
             first = false;
@@ -440,34 +529,194 @@ public class Main {
         opponentsLabel.setText(sb.toString());
     }
 
-    private String promptWildColor() {
-        return (String) JOptionPane.showInputDialog(
-                frame,
-                "Wild card played! Choose a color:",
-                "Select Wild Color",
-                JOptionPane.PLAIN_MESSAGE,
-                null,
-                VALID_COLORS,
-                VALID_COLORS[0]
-        );
+    // ---------------- SERVER LOGIC ----------------
+
+    private void acceptClientsLoop() {
+        while (!serverSocket.isClosed()) {
+            try {
+                Socket clientSocket = serverSocket.accept();
+                Thread clientThread = new Thread(() -> handleClientConnection(clientSocket));
+                clientThread.setDaemon(true);
+                clientThread.start();
+            } catch (IOException ex) {
+                break;
+            }
+        }
     }
 
-    private void refreshGameView(String message) {
-        int playerNum = currentPlayerIndex + 1;
-        String dirSymbol = numPlayers == 2 ? "2P" : (clockwise ? "↻ CW" : "↺ CCW");
-        turnBannerLabel.setText("PLAYER " + playerNum + "'S TURN  [" + dirSymbol + "]");
-        updateOpponentsLabel();
-        statusBannerLabel.setText(message);
-        setControlsEnabled(true);
-        topCardPanel.repaint();
-        handPanel.revalidate();
-        handPanel.repaint();
+    private void handleClientConnection(Socket clientSocket) {
+        try {
+            ObjectOutputStream cOut = new ObjectOutputStream(clientSocket.getOutputStream());
+            ObjectInputStream cIn = new ObjectInputStream(clientSocket.getInputStream());
+
+            Object firstObj = cIn.readObject();
+            int code = (firstObj instanceof Integer) ? (Integer) firstObj : -1;
+
+            synchronized (serverLock) {
+                if (code != hostedRoomCode) {
+                    cOut.writeObject("ERROR: Incorrect room code.");
+                    cOut.flush();
+                    clientSocket.close();
+                    return;
+                }
+                if (serverGameStarted || sessions.size() >= hostedMaxPlayers) {
+                    cOut.writeObject("ERROR: Room is full or game already started.");
+                    cOut.flush();
+                    clientSocket.close();
+                    return;
+                }
+
+                int playerIdx = sessions.size();
+                ClientSession session = new ClientSession(playerIdx, clientSocket, cOut, cIn);
+                sessions.add(session);
+
+                if (sessions.size() == hostedMaxPlayers) {
+                    startServerGame("Room full! Game started. Player 1's turn.");
+                } else {
+                    broadcastLobbyState("Player " + (playerIdx + 1) + " joined the room.");
+                }
+            }
+
+            while (true) {
+                Object obj = cIn.readObject();
+                if (obj instanceof ActionPacket action) {
+                    processServerAction(action);
+                }
+            }
+        } catch (Exception ignored) {
+        }
     }
 
-    private void setControlsEnabled(boolean enabled) {
-        inputLocked = !enabled;
-        drawButton.setEnabled(enabled);
-        playButton.setEnabled(enabled);
+    private void startServerGame(String initialStatus) {
+        serverDeck = new Deck();
+        serverHands = new ArrayList<>();
+        for (int i = 0; i < hostedMaxPlayers; i++) {
+            serverHands.add(new Hand(serverDeck));
+        }
+
+        serverTopCard = serverDeck.draw();
+        while (serverTopCard.getWild() || !serverTopCard.getFace().matches("[0-9]")) {
+            serverDeck.shuffle();
+            serverTopCard = serverDeck.draw();
+        }
+
+        serverCurrentPlayer = 0;
+        serverClockwise = true;
+        serverGameStarted = true;
+        broadcastGameState(initialStatus, false, -1);
+    }
+
+    private void processServerAction(ActionPacket action) {
+        synchronized (serverLock) {
+            if (!serverGameStarted || action.playerIndex != serverCurrentPlayer) {
+                return;
+            }
+
+            Hand hand = serverHands.get(serverCurrentPlayer);
+            int pNum = serverCurrentPlayer + 1;
+
+            if (action.type == ActionType.DRAW) {
+                hand.draw(serverDeck, 1);
+                serverCurrentPlayer = getNextPlayerIndex(serverCurrentPlayer, hostedMaxPlayers, serverClockwise);
+                broadcastGameState("Player " + pNum + " drew a card.", false, -1);
+                return;
+            }
+
+            if (action.type == ActionType.PLAY) {
+                if (action.cardIndex < 0 || action.cardIndex >= hand.size()) {
+                    return;
+                }
+                Card cardToRemove = hand.getHand().get(action.cardIndex);
+                if (!cardToRemove.canPlay(serverTopCard)) {
+                    return;
+                }
+
+                Card playedCard = cardToRemove;
+                if (playedCard.getWild()) {
+                    String col = isValidColor(action.wildColor) ? action.wildColor : "Red";
+                    playedCard = new Card(playedCard.getFace(), col, true);
+                }
+
+                hand.play(cardToRemove);
+                serverTopCard = playedCard;
+
+                StringBuilder msg = new StringBuilder("Player " + pNum + " played " + describeCard(playedCard) + ".");
+                if (hand.size() == 1) {
+                    msg.append(" Player ").append(pNum).append(" yelled UNO!");
+                }
+
+                if (hand.size() == 0) {
+                    msg.append(" Player ").append(pNum).append(" wins the game!");
+                    broadcastGameState(msg.toString(), false, serverCurrentPlayer);
+                    return;
+                }
+
+                boolean penaltyDelay = false;
+                String face = playedCard.getFace();
+                if (face.equals("Reverse")) {
+                    if (hostedMaxPlayers == 2) {
+                        serverCurrentPlayer = getNextPlayerIndex(serverCurrentPlayer, hostedMaxPlayers, serverClockwise);
+                        msg.append(" Reverse in 2-player skips the opponent!");
+                    } else {
+                        serverClockwise = !serverClockwise;
+                        msg.append(" Direction reversed!");
+                    }
+                } else if (face.equals("Skip")) {
+                    int skipped = getNextPlayerIndex(serverCurrentPlayer, hostedMaxPlayers, serverClockwise);
+                    serverCurrentPlayer = skipped;
+                    msg.append(" Player ").append(skipped + 1).append(" was skipped!");
+                } else if (face.equals("Draw Two")) {
+                    int target = getNextPlayerIndex(serverCurrentPlayer, hostedMaxPlayers, serverClockwise);
+                    serverHands.get(target).draw(serverDeck, 2);
+                    serverCurrentPlayer = target;
+                    penaltyDelay = true;
+                    msg.append(" Player ").append(target + 1).append(" gained 2 cards and is skipped!");
+                } else if (face.equals("Draw Four")) {
+                    int target = getNextPlayerIndex(serverCurrentPlayer, hostedMaxPlayers, serverClockwise);
+                    serverHands.get(target).draw(serverDeck, 4);
+                    serverCurrentPlayer = target;
+                    penaltyDelay = true;
+                    msg.append(" Player ").append(target + 1).append(" gained 4 cards and is skipped!");
+                }
+
+                serverCurrentPlayer = getNextPlayerIndex(serverCurrentPlayer, hostedMaxPlayers, serverClockwise);
+                broadcastGameState(msg.toString(), penaltyDelay, -1);
+            }
+        }
+    }
+
+    private void broadcastLobbyState(String status) {
+        int[] counts = new int[hostedMaxPlayers];
+        for (ClientSession s : sessions) {
+            StatePacket p = new StatePacket(
+                    s.playerIndex, hostedMaxPlayers, hostedRoomCode, sessions.size(),
+                    false, null, null, 0, true, counts, status, false, -1
+            );
+            s.send(p);
+        }
+    }
+
+    private void broadcastGameState(String status, boolean penaltyDelay, int winnerIdx) {
+        int[] counts = new int[hostedMaxPlayers];
+        for (int i = 0; i < hostedMaxPlayers; i++) {
+            counts[i] = serverHands.get(i).size();
+        }
+        for (ClientSession s : sessions) {
+            StatePacket p = new StatePacket(
+                    s.playerIndex, hostedMaxPlayers, hostedRoomCode, sessions.size(),
+                    true, serverHands.get(s.playerIndex), serverTopCard,
+                    serverCurrentPlayer, serverClockwise, counts, status, penaltyDelay, winnerIdx
+            );
+            s.send(p);
+        }
+    }
+
+    private boolean isValidColor(String c) {
+        if (c == null) return false;
+        for (String v : VALID_COLORS) {
+            if (v.equalsIgnoreCase(c)) return true;
+        }
+        return false;
     }
 
     private String describeCard(Card card) {
@@ -543,6 +792,53 @@ public class Main {
         g.dispose();
     }
 
+    private enum ActionType implements Serializable {
+        DRAW, PLAY
+    }
+
+    private record ActionPacket(ActionType type, int playerIndex, int cardIndex, String wildColor) implements Serializable {
+    }
+
+    private record StatePacket(
+            int yourPlayerIndex,
+            int numPlayers,
+            int roomCode,
+            int connectedCount,
+            boolean gameStarted,
+            Hand yourHand,
+            Card topCard,
+            int currentPlayerIndex,
+            boolean clockwise,
+            int[] opponentCounts,
+            String statusMessage,
+            boolean endOfTurnPenaltyDelay,
+            int winnerPlayerIndex
+    ) implements Serializable {
+    }
+
+    private static class ClientSession {
+        final int playerIndex;
+        final Socket socket;
+        final ObjectOutputStream out;
+        final ObjectInputStream in;
+
+        ClientSession(int playerIndex, Socket socket, ObjectOutputStream out, ObjectInputStream in) {
+            this.playerIndex = playerIndex;
+            this.socket = socket;
+            this.out = out;
+            this.in = in;
+        }
+
+        void send(Object obj) {
+            try {
+                out.writeObject(obj);
+                out.flush();
+                out.reset();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
     private class TopCardPanel extends JPanel {
         TopCardPanel() {
             setOpaque(false);
@@ -569,11 +865,10 @@ public class Main {
             addMouseListener(new MouseAdapter() {
                 @Override
                 public void mouseClicked(MouseEvent e) {
-                    if (inputLocked || players == null || players.isEmpty()) {
+                    if (inputLocked || myPlayerIndex != currentPlayerIndex || myHand == null) {
                         return;
                     }
-                    Hand hand = players.get(currentPlayerIndex);
-                    for (int i = 0; i < hand.size(); i++) {
+                    for (int i = 0; i < myHand.size(); i++) {
                         int x = 16 + i * (CARD_W + GAP);
                         int y = (i == selectedCardIndex) ? TOP_PADDING - 14 : TOP_PADDING;
                         if (e.getX() >= x && e.getX() <= x + CARD_W && e.getY() >= y && e.getY() <= y + CARD_H) {
@@ -588,24 +883,24 @@ public class Main {
 
         @Override
         public Dimension getPreferredSize() {
-            int count = (players == null || players.isEmpty()) ? 0 : players.get(currentPlayerIndex).size();
-            int width = Math.max(820, 32 + count * (CARD_W + GAP));
+            int count = (myHand == null) ? 0 : myHand.size();
+            int width = Math.max(840, 32 + count * (CARD_W + GAP));
             return new Dimension(width, 165);
         }
 
         @Override
         protected void paintComponent(Graphics g) {
             super.paintComponent(g);
-            if (players == null || players.isEmpty()) {
+            if (myHand == null) {
                 return;
             }
-            Hand hand = players.get(currentPlayerIndex);
+            boolean isMyTurn = !inputLocked && (myPlayerIndex == currentPlayerIndex);
             Graphics2D g2 = (Graphics2D) g;
-            for (int i = 0; i < hand.size(); i++) {
-                Card card = hand.getHand().get(i);
+            for (int i = 0; i < myHand.size(); i++) {
+                Card card = myHand.getHand().get(i);
                 int x = 16 + i * (CARD_W + GAP);
-                boolean playable = !inputLocked && card.canPlay(topCard);
-                boolean selected = (i == selectedCardIndex);
+                boolean playable = isMyTurn && card.canPlay(topCard);
+                boolean selected = isMyTurn && (i == selectedCardIndex);
                 drawUnoCard(g2, card, x, TOP_PADDING, CARD_W, CARD_H, playable, selected);
             }
         }

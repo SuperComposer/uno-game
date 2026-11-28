@@ -1,3 +1,4 @@
+import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Comparator;
 
@@ -5,7 +6,7 @@ import java.util.Comparator;
  * Represents a player's hand in an Uno game, supporting card management,
  * sorting, and play validation.
  */
-public class Hand {
+public class Hand implements Serializable {
     private ArrayList<Card> hand = new ArrayList<>();
 
     public Hand(Deck deck) {
@@ -62,7 +63,6 @@ public class Hand {
         sb.append("=== Player Hand (").append(hand.size()).append(" cards) ===\n");
         for (int i = 0; i < hand.size(); i++) {
             sb.append(String.format("[%3d]: %s\n", i + 1, "\n" + hand.get(i).toString()));
-
         }
         sb.append("===========================");
         return sb.toString();

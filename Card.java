@@ -1,45 +1,51 @@
+import java.io.Serializable;
+import java.util.Objects;
+
 /**
  * Represents a single Uno card, containing a face value, color, and wild status,
  * along with game logic for match validity.
  */
-public class Card {
+public class Card implements Serializable {
     private String face;
     private String color;
     private boolean wild;
 
-    public Card(String face, String color, boolean wild){
+    public Card(String face, String color, boolean wild) {
         this.face = face;
         this.color = color;
         this.wild = wild;
     }
 
-    public String getFace(){
+    public String getFace() {
         return face;
     }
 
-    public String getColor(){
+    public String getColor() {
         return color;
     }
 
-    public void setColor(String color){
+    public void setColor(String color) {
         this.color = color;
     }
 
-    public boolean getWild(){
+    public boolean getWild() {
         return wild;
     }
 
-    public boolean canPlay(Card c){
-        if(c.getFace().equals(face) || c.getColor().equals(color)){
+    public boolean canPlay(Card c) {
+        if (c == null) {
+            return false;
+        }
+        if (Objects.equals(c.getFace(), face) || Objects.equals(c.getColor(), color)) {
             return true;
-        }else if(wild){
+        } else if (wild) {
             return true;
         }
         return false;
     }
 
-    public boolean canPlay(String color){
-        if(this.color == color || wild){
+    public boolean canPlay(String color) {
+        if (Objects.equals(this.color, color) || wild) {
             return true;
         }
         return false;
@@ -47,11 +53,11 @@ public class Card {
 
     @Override
     public boolean equals(Object obj) {
-        if(obj instanceof Card){
+        if (obj instanceof Card) {
             Card c = (Card) obj;
-            if(c.getFace() == face && c.getColor() == color && c.getWild() == wild){
-                return true;
-            }
+            return Objects.equals(c.getFace(), face)
+                    && Objects.equals(c.getColor(), color)
+                    && c.getWild() == wild;
         }
         return false;
     }
